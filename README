@@ -1,0 +1,4 @@
+COMMANDS TO RUN THIS PROJECT :
+To run backennd server---- cd backend then npm run dev
+To run frontend server---- cd PROJECT then npm run dev 
+To install execl and pdf dependencies---- npm install xlsx file-saver jspdf jspdf-autotable

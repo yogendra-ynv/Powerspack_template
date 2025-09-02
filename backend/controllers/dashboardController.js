@@ -1,91 +1,67 @@
 const { sql, getPool } = require('../config/database');
 
-// Get production metrics data (Left table)
+// Get production metrics data (Left table) — via stored procedure
 const getProductionMetrics = async (req, res) => {
   try {
-    const { startDate, endDate, shiftCode, machineCode, erpCode } = req.query;
-  
-    const pool = await getPool();
-    
-    let query = `
-      WITH HourlyData AS (
-  SELECT 
-    pr.ShiftWorkingHour AS LineHour,
-    SUM(ci.FBE_Unit * ps.ProductionQty) AS FBE,         --FBE = (FBE_Unit * ProductionQty)
-    COUNT(*) AS RejectionCount,
-    SUM(ci.FBE_Unit) AS RejFBE
-  FROM [dbo].[PU_PartRejection] pr
-  INNER JOIN [dbo].[Cor_Items] ci ON pr.ERPCode = ci.ERPCode
-  INNER JOIN [dbo].[ProductionSchedule] ps ON pr.RowID = ps.RowID
-  WHERE pr.Productiondate >= @startDate 
-    AND pr.Productiondate <= @endDate
+    const {
+      startDate,
+      endDate,
+      // SP-supported filters:
+      erpCode,
+      customerName,
+      MoldNumber,
+      // Ignored by SP for now (kept for future extension):
+      shiftCode,
+      machineCode,
+    } = req.query;
 
-    `;
-    
+    if (!startDate || !endDate) {
+      return res.status(400).json({ error: 'startDate and endDate are required' });
+    }
+
+    const pool = await getPool();
     const request = pool.request();
-    request.input('startDate', sql.DateTime, startDate);
-    request.input('endDate', sql.DateTime, endDate);
-    
-    // Add optional filters
-    if (shiftCode) {
-      query += ' AND pr.ShiftCode = @shiftCode';
-      request.input('shiftCode', sql.VarChar, shiftCode);
-    }
-    
-    if (machineCode) {
-      query += ' AND pr.MachineCode = @machineCode';
-      request.input('machineCode', sql.VarChar, machineCode);
-    }
-    
-    if (erpCode) {
-      query += ' AND pr.ERPCode = @erpCode';
-      request.input('erpCode', sql.VarChar, erpCode);
-    }
-    
-     query += `
-        GROUP BY pr.ShiftWorkingHour
-      ),
-      AllHours AS (
-        SELECT number AS LineHour
-        FROM master.dbo.spt_values 
-        WHERE type = 'P' AND number BETWEEN 1 AND 12
-      )
-      SELECT 
-        ah.LineHour,
-        ISNULL(hd.FBE, 0) AS FBE,
-        ISNULL(hd.RejectionCount, 0) AS Rej,
-        ISNULL(hd.RejectionCount * hd.FBE, 0) AS RejFBE,
-        CASE 
-          WHEN ISNULL(hd.FBE, 0) = 0 THEN '0%'
-          ELSE FORMAT((hd.RejectionCount * 1.0 / hd.FBE) * 100, 'N2') + '%'   --rej%=Rej. PCS / FBE x 100)
-        END AS RejPercent
-      FROM AllHours ah
-      LEFT JOIN HourlyData hd ON ah.LineHour = hd.LineHour
-      ORDER BY ah.LineHour
-    `;
-    
-    const result = await request.query(query);
-    
-    // Calculate totals
-    const totals = result.recordset.reduce((acc, row) => ({
-      FBE: acc.FBE + row.FBE,
-      Rej: acc.Rej + row.Rej,
-      RejFBE: acc.RejFBE + row.RejFBE
-    }), { FBE: 0, Rej: 0, RejFBE: 0 });
-    
-    totals.RejPercent = totals.FBE > 0 ? 
-      ((totals.Rej / totals.FBE) * 100).toFixed(2) + '%' : '0%';
-    
-    res.json({
-      data: result.recordset,
-      totals: {
-        LineHour: 'Total',
-        ...totals
-      }
+
+    // Stored proc expects DATE (not DATETIME)
+    request.input('FromDate', sql.Date, new Date(startDate));
+    request.input('ToDate', sql.Date, new Date(endDate));
+    request.input('ERPCode', sql.NVarChar(50), erpCode || null);
+    request.input('CustomerName', sql.NVarChar(100), customerName || null);
+    request.input('MoldNumber', sql.NVarChar(100), MoldNumber || null);
+    request.input('ShiftCode', sql.NVarChar(1), shiftCode || null);
+
+    // Fully-qualify if proc is in Demolding_PN3
+    const spResult = await request.execute('[Demolding_PN3].dbo.Temp_GetProdRej');
+
+    // SP returns: ShiftProductionHr, TotalProdFBE, TotalRejPCS, TotalRejFBE
+    const rows = spResult.recordset || [];
+    const byHour = new Map(rows.map(r => [Number(r.ShiftProductionHr), r]));
+
+    // Ensure hours 1–12 and compute % like before
+    const data = Array.from({ length: 12 }, (_, i) => {
+      const hr = i + 1;
+      const r = byHour.get(hr) || { TotalProdFBE: 0, TotalRejPCS: 0, TotalRejFBE: 0 };
+      const FBE = Number(r.TotalProdFBE) || 0;
+      const Rej = Number(r.TotalRejPCS) || 0;
+      const RejFBE = Number(r.TotalRejFBE) || 0;
+      const RejPercent = FBE > 0 ? ((Rej / FBE) * 100).toFixed(2) + '%' : '0%';
+      return { LineHour: hr, FBE, Rej, RejFBE, RejPercent };
     });
-    
+
+    // Totals
+    const totals = data.reduce(
+      (acc, row) => ({
+        FBE: acc.FBE + row.FBE,
+        Rej: acc.Rej + row.Rej,
+        RejFBE: acc.RejFBE + row.RejFBE,
+      }),
+      { FBE: 0, Rej: 0, RejFBE: 0 }
+    );
+    totals.RejPercent = totals.FBE > 0 ? ((totals.Rej / totals.FBE) * 100).toFixed(2) + '%' : '0%';
+
+    res.json({ data, totals: { LineHour: 'Total', ...totals } });
   } catch (error) {
-    console.error('Error fetching production metrics:', error);
+    console.error('Error fetching production metrics (SP):', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -93,70 +69,82 @@ const getProductionMetrics = async (req, res) => {
 // Get customer details data (Right table)
 const getCustomerDetails = async (req, res) => {
   try {
-    const { startDate, endDate, shiftCode, machineCode, erpCode } = req.query;
+    const { startDate, endDate, shiftCode, machineCode, erpCode ,dayName } = req.query;
 
     let pool;
     try {
-      // 🔍 Try connecting to the database
       pool = await getPool();
     } catch (connectionError) {
       console.error('❌ Database connection failed:', connectionError.message || connectionError);
       return res.status(500).json({ "inshort connection url problem": 'Database connection failed' });
     }
 
-    // const pool = await getPool();
-    
-    // rc for reasoncode ,pr for partRejection , ci for Cor_Item   
     let query = `
       SELECT 
-        ci.CustomerPartNumber as Customer,
-        ci.NickName as Category,
-        ci.MoldNumber as ToolNo,
-        ci.ERPCode,
-        COUNT(*) as RejPCS,
-        rc.Description as RDescr,
-        ci.Cost_PerUnit as Cost
-      FROM [dbo].[PU_PartRejection] pr
-      INNER JOIN [dbo].[Cor_Items] ci ON pr.ERPCode = ci.ERPCode
-      INNER JOIN [dbo].[Cor_ReasonCodes] rc ON pr.ReasonCode = rc.ReasonCode
-      WHERE pr.Productiondate >= @startDate 
+        ci.CustomerName AS Customer,
+         pr.MoldNumber AS ToolNo,
+        pr.ERPCode,
+        pr.ShiftCode AS shiftCode,
+        pr.MachineCode,
+        ci.NickName AS Category,
+        rc.Description AS RDescr,
+        ci.Cost_PerUnit AS Cost,
+       
+        COUNT(pr.RowID) AS RejPCS
+      FROM [dbo].[PU_PartRejection] pr 
+      INNER JOIN [dbo].[Cor_ReasonCodes] rc 
+        ON pr.ReasonCode = rc.ReasonCode
+      INNER JOIN (
+        SELECT DISTINCT ERPCode, CustomerName, NickName, ItemName, Cost_PerUnit
+        FROM dbo.cor_items
+      ) AS ci 
+        ON pr.ERPCode = ci.ERPCode
+        WHERE pr.Productiondate >= @startDate
         AND pr.Productiondate <= @endDate
     `;
-    
+
     const request = pool.request();
     request.input('startDate', sql.DateTime, startDate);
     request.input('endDate', sql.DateTime, endDate);
-    
-    // Add optional filters
+
     if (shiftCode) {
       query += ' AND pr.ShiftCode = @shiftCode';
       request.input('shiftCode', sql.VarChar, shiftCode);
     }
-    
+
     if (machineCode) {
       query += ' AND pr.MachineCode = @machineCode';
       request.input('machineCode', sql.VarChar, machineCode);
     }
-    
+
     if (erpCode) {
       query += ' AND pr.ERPCode = @erpCode';
       request.input('erpCode', sql.VarChar, erpCode);
     }
-    
+
+    if (dayName) {
+  query += ' AND ps.DayName = @dayName';
+  request.input('dayName', sql.VarChar, dayName);
+}
+
     query += `
-      GROUP BY ci.CustomerPartNumber, ci.NickName, ci.MoldNumber, 
-               ci.ERPCode, rc.Description, ci.Cost_PerUnit
-      ORDER BY COUNT(*) DESC
+      GROUP BY 
+        ci.CustomerName, pr.MoldNumber, ci.NickName, 
+        pr.ERPCode, pr.MachineCode, rc.Description, ci.Cost_PerUnit, pr.ShiftCode
+      ORDER BY COUNT(pr.RowID) DESC
     `;
-    
+
     const result = await request.query(query);
-    
+
     // Calculate totals
-    const totals = result.recordset.reduce((acc, row) => ({
-      RejPCS: acc.RejPCS + row.RejPCS,
-      Cost: acc.Cost + (row.Cost * row.RejPCS)
-    }), { RejPCS: 0, Cost: 0 });
-    
+    const totals = result.recordset.reduce(
+      (acc, row) => ({
+        RejPCS: acc.RejPCS + row.RejPCS,
+        Cost: acc.Cost + (row.Cost * row.RejPCS),
+      }),
+      { RejPCS: 0, Cost: 0 }
+    );
+
     res.json({
       data: result.recordset,
       totals: {
@@ -164,15 +152,18 @@ const getCustomerDetails = async (req, res) => {
         Category: '',
         ToolNo: '',
         ERPCode: '',
+        MachineCode: '',
         RejPCS: totals.RejPCS,
+        dayName: '',
+        shiftCode: '',
         RDescr: '',
-        Cost: Math.round(totals.Cost)
-      }
+         DayName: '',   
+        Cost: Math.round(totals.Cost),
+      },
     });
-    
   } catch (error) {
-    console.error('Error fetching customer details:');
-    res.status(500).json({ 'fine': 'Internal server error' });
+    console.error('Error fetching customer details:', error);
+    res.status(500).json({ error: 'Internal server error' });
   }
 };
 
@@ -180,26 +171,29 @@ const getCustomerDetails = async (req, res) => {
 const getWeeklySchedule = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-  
+
     const pool = await getPool();
-    
+
     const query = `
       SELECT 
-        pr.ShiftCode,
-        DATENAME(WEEKDAY, pr.Productiondate) as DayName,
-        COUNT(*) as RejectionCount,
-        ci.FBE_Unit,
+        rpt.ShiftCode,
+        rpt.DayName,
+        COUNT(pr.RowID) AS RejectionCount,
+        SUM(rpt.FBE_Unit) AS TotalFBEUnits,
         CASE 
-          WHEN SUM(ci.FBE_Unit) = 0 THEN '0%'
-          ELSE FORMAT((CAST(COUNT(*) as FLOAT) / SUM(ci.FBE_Unit)) * 100, 'N2') + '%'
-        END as RejPercent
-      FROM [dbo].[PU_PartRejection] pr
-      INNER JOIN [dbo].[Cor_Items] ci ON pr.ERPCode = ci.ERPCode
-      WHERE pr.Productiondate >= @startDate 
-        AND pr.Productiondate <= @endDate
-      GROUP BY pr.ShiftCode, DATENAME(WEEKDAY, pr.Productiondate), ci.FBE_Unit
-      ORDER BY pr.ShiftCode, 
-        CASE DATENAME(WEEKDAY, pr.Productiondate)
+          WHEN SUM(rpt.FBE_Unit) = 0 THEN '0%'
+          ELSE FORMAT((CAST(COUNT(pr.RowID) AS FLOAT) / SUM(rpt.FBE_Unit)) * 100, 'N2') + '%'
+        END AS RejPercent
+      FROM [Demolding_PN3].[dbo].[Rpt_ProductionShiftSummary] rpt
+      LEFT JOIN [dbo].[PU_PartRejection] pr 
+        ON pr.MachineCode = rpt.MachineCode
+       AND pr.ProductionDate = rpt.ProductionDate
+       AND pr.ShiftCode = rpt.ShiftCode
+      WHERE rpt.ProductionDate >= @startDate
+        AND rpt.ProductionDate <= @endDate
+      GROUP BY rpt.ShiftCode, rpt.DayName
+      ORDER BY rpt.ShiftCode, 
+        CASE rpt.DayName
           WHEN 'Monday' THEN 1
           WHEN 'Tuesday' THEN 2
           WHEN 'Wednesday' THEN 3
@@ -209,14 +203,13 @@ const getWeeklySchedule = async (req, res) => {
           WHEN 'Sunday' THEN 7
         END
     `;
-    console.log('error',query);
+
     const request = pool.request();
     request.input('startDate', sql.DateTime, startDate);
     request.input('endDate', sql.DateTime, endDate);
-    
+
     const result = await request.query(query);
     res.json(result.recordset);
-    
   } catch (error) {
     console.error('Error fetching weekly schedule:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -227,61 +220,77 @@ const getWeeklySchedule = async (req, res) => {
 const getFilterOptions = async (req, res) => {
   try {
     const pool = await getPool();
-    
-    // Get shifts
+
     const shiftsQuery = `
-      SELECT DISTINCT ShiftCode, ShiftName 
-      FROM [dbo].[mstShifts] 
-      WHERE IsActive = 1
+      SELECT DISTINCT ShiftCode 
+      FROM [Demolding_PN3].[dbo].[Rpt_ProductionShiftSummary]
+      WHERE ShiftCode IS NOT NULL
       ORDER BY ShiftCode
     `;
-    
-    // Get machines/lines
+
     const machinesQuery = `
       SELECT DISTINCT MachineCode 
-      FROM [dbo].[PU_PartRejection]
+      FROM [Demolding_PN3].[dbo].[Rpt_ProductionShiftSummary]
+      WHERE MachineCode IS NOT NULL
       ORDER BY MachineCode
     `;
-    
-    // Get customers
+
     const customersQuery = `
-      SELECT DISTINCT CustomerPartNumber 
-      FROM [dbo].[Cor_Items]
-      WHERE CustomerPartNumber IS NOT NULL
-      ORDER BY CustomerPartNumber
+      SELECT DISTINCT CustomerName 
+      FROM [Demolding_PN3].[dbo].[Rpt_ProductionShiftSummary]
+      WHERE CustomerName IS NOT NULL
+      ORDER BY CustomerName
     `;
-    
-    // Get ERP codes
+
     const erpCodesQuery = `
       SELECT DISTINCT ERPCode 
-      FROM [dbo].[Cor_Items]
+      FROM [dbo].[PU_PartRejection]
+      WHERE ERPCode IS NOT NULL
       ORDER BY ERPCode
     `;
-    
-    // Get reasons
+
     const reasonsQuery = `
       SELECT ReasonCode, Description 
       FROM [dbo].[Cor_ReasonCodes]
       WHERE IsActive = '1'
       ORDER BY Description
     `;
-    
-    const [shifts, machines, customers, erpCodes, reasons] = await Promise.all([
+
+    const dayQuery = `
+      SELECT DayName 
+      FROM [Demolding_PN3].[dbo].[Rpt_ProductionShiftSummary]
+      WHERE DayName IS NOT NULL
+      GROUP BY DayName
+      ORDER BY 
+        CASE DayName
+          WHEN 'Monday' THEN 1
+          WHEN 'Tuesday' THEN 2
+          WHEN 'Wednesday' THEN 3
+          WHEN 'Thursday' THEN 4
+          WHEN 'Friday' THEN 5
+          WHEN 'Saturday' THEN 6
+          WHEN 'Sunday' THEN 7
+        END
+    `;
+
+    const [shifts, machines, customers, erpCodes, reasons, days] = await Promise.all([
       pool.request().query(shiftsQuery),
       pool.request().query(machinesQuery),
       pool.request().query(customersQuery),
       pool.request().query(erpCodesQuery),
-      pool.request().query(reasonsQuery)
+      pool.request().query(reasonsQuery),
+      pool.request().query(dayQuery),
     ]);
-    
-    res.json({
-      shifts: shifts.recordset,
-      machines: machines.recordset,
-      customers: customers.recordset,
-      erpCodes: erpCodes.recordset,
-      reasons: reasons.recordset
-    });
-    
+
+   res.json({
+  shifts: shifts.recordset,                                 
+  machines: machines.recordset,                          
+  customers: customers.recordset.map(c => ({ CustomerName: c.CustomerName })),
+  erpCodes: erpCodes.recordset.map(e => ({ ERPCode: e.ERPCode })),
+  reasons: reasons.recordset.map(r => ({ ReasonCode: r.ReasonCode, Description: r.Description })),
+  days: days.recordset.map(d => ({ DayName: d.DayName })),
+  // toolNos: toolNos.recordset.map(t => ({ ToolNo: t.ToolNo })), // <-- NEW
+});
   } catch (error) {
     console.error('Error fetching filter options:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -292,5 +301,5 @@ module.exports = {
   getProductionMetrics,
   getCustomerDetails,
   getWeeklySchedule,
-  getFilterOptions
+  getFilterOptions,
 };
